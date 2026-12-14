@@ -9,6 +9,7 @@
           "name": "Name",
           "battery_soc_entity": "Battery state of charge",
           "home_consumption_entity": "Home consumption power",
+          "excluded_loads": "Excluded consumption (optional)",
           "battery_power_entity": "Battery power",
           "capacity_kwh": "Battery capacity",
           "reserve_soc": "Reserve state of charge",
@@ -17,6 +18,7 @@
           "discharge_threshold_w": "Discharge threshold"
         },
         "data_description": {
+          "excluded_loads": "Add power sensors already included in home consumption. Optionally select an on/off signal to exclude each load only while that signal is on. Changes reset learned history.",
           "reserve_soc_entity": "Select a number or input_number to override the static reserve (0–99%). Leave empty to use the static value."
         }
       },
@@ -27,6 +29,7 @@
           "name": "Name",
           "battery_soc_entity": "Battery state of charge",
           "home_consumption_entity": "Home consumption power",
+          "excluded_loads": "Excluded consumption (optional)",
           "battery_power_entity": "Battery power",
           "capacity_kwh": "Battery capacity",
           "reserve_soc": "Reserve state of charge",
@@ -35,6 +38,7 @@
           "discharge_threshold_w": "Discharge threshold"
         },
         "data_description": {
+          "excluded_loads": "Add power sensors already included in home consumption. Optionally select an on/off signal to exclude each load only while that signal is on. Changes reset learned history.",
           "reserve_soc_entity": "Select a number or input_number to override the static reserve (0–99%). Leave empty to use the static value."
         }
       }
@@ -46,6 +50,8 @@
       "entity_not_numeric": "The selected entity must currently have a finite numeric value.",
       "invalid_capacity": "Capacity must be a finite value greater than 0 kWh.",
       "invalid_entity": "Select a sensor entity.",
+      "invalid_excluded_load": "Select distinct power sensors, different from the main sources, with optional binary_sensor, input_boolean, or switch signals.",
+      "invalid_surplus_state": "The surplus-active entity must currently be on or off.",
       "invalid_power_sign": "Select whether positive or negative battery power means discharge.",
       "invalid_power_unit": "The selected power entity must use W or kW.",
       "invalid_reserve": "Reserve state of charge must be between 0% and 99%.",
@@ -61,6 +67,16 @@
     }
   },
   "selector": {
+    "excluded_load": {
+      "fields": {
+        "power_entity": {
+          "name": "Power sensor"
+        },
+        "surplus_entity": {
+          "name": "Surplus-active signal (optional)"
+        }
+      }
+    },
     "battery_power_sign": {
       "options": {
         "positive": "Positive means discharge",

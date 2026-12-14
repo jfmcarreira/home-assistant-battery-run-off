@@ -11,7 +11,12 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import HomeAssistant
 
 from . import BatteryRuntimeConfigEntry
-from .const import SOURCE_ENTITY_KEYS, STORAGE_VERSION
+from .const import (
+    CONF_POWER_ENTITY,
+    CONF_SURPLUS_ENTITY,
+    SOURCE_ENTITY_KEYS,
+    STORAGE_VERSION,
+)
 from .model import PredictionResult, ProfileCell
 
 
@@ -73,7 +78,9 @@ async def async_get_config_entry_diagnostics(
         if key in SOURCE_ENTITY_KEYS
         or (key.endswith("_entity") and isinstance(value, str))
     }
-    redacted_config = async_redact_data(config, entity_keys | {CONF_NAME})
+    redacted_config = async_redact_data(
+        config, entity_keys | {CONF_NAME, CONF_POWER_ENTITY, CONF_SURPLUS_ENTITY}
+    )
 
     return {
         "config_entry": {

@@ -29,9 +29,12 @@ from .const import (
     CONF_BATTERY_SOC_ENTITY,
     CONF_CAPACITY_KWH,
     CONF_DISCHARGE_THRESHOLD_W,
+    CONF_EXCLUDED_LOADS,
     CONF_HOME_CONSUMPTION_ENTITY,
+    CONF_POWER_ENTITY,
     CONF_RESERVE_SOC,
     CONF_RESERVE_SOC_ENTITY,
+    CONF_SURPLUS_ENTITY,
     DEFAULT_BATTERY_POWER_SIGN,
     DEFAULT_DISCHARGE_THRESHOLD_W,
     DOMAIN,
@@ -75,6 +78,26 @@ CONFIG_SCHEMA = vol.Schema(
         vol.Required(CONF_NAME): selector.TextSelector(),
         vol.Required(CONF_BATTERY_SOC_ENTITY): SOC_ENTITY_SELECTOR,
         vol.Required(CONF_HOME_CONSUMPTION_ENTITY): POWER_ENTITY_SELECTOR,
+        vol.Optional(CONF_EXCLUDED_LOADS): selector.ObjectSelector(
+            selector.ObjectSelectorConfig(
+                multiple=True,
+                label_field=CONF_POWER_ENTITY,
+                translation_key="excluded_load",
+                fields={
+                    CONF_POWER_ENTITY: {
+                        "required": True,
+                        "selector": POWER_ENTITY_SELECTOR,
+                    },
+                    CONF_SURPLUS_ENTITY: {
+                        "selector": selector.EntitySelector(
+                            selector.EntitySelectorConfig(
+                                domain=["binary_sensor", "input_boolean", "switch"]
+                            )
+                        ),
+                    },
+                },
+            )
+        ),
         vol.Required(CONF_BATTERY_POWER_ENTITY): POWER_ENTITY_SELECTOR,
         vol.Required(CONF_CAPACITY_KWH): selector.NumberSelector(
             selector.NumberSelectorConfig(
@@ -152,6 +175,49 @@ def _normalize_input(
             errors[CONF_RESERVE_SOC_ENTITY] = "invalid_reserve_entity"
     else:
         data.pop(CONF_RESERVE_SOC_ENTITY, None)
+
+    loads = data.get(CONF_EXCLUDED_LOADS, [])
+    seen: set[str] = set()
+    if not isinstance(loads, list):
+        errors[CONF_EXCLUDED_LOADS] = "invalid_excluded_load"
+    else:
+        normalized_loads = []
+        for load in loads:
+            if not isinstance(load, dict):
+                errors[CONF_EXCLUDED_LOADS] = "invalid_excluded_load"
+                continue
+            power = load.get(CONF_POWER_ENTITY)
+            signal = load.get(CONF_SURPLUS_ENTITY)
+            if (
+                not isinstance(power, str)
+                or not valid_entity_id(power)
+                or not power.startswith("sensor.")
+                or power in seen
+                or power in (data.get(key) for key in SOURCE_ENTITY_KEYS)
+                or (
+                    signal is not None
+                    and (
+                        not isinstance(signal, str)
+                        or not valid_entity_id(signal)
+                        or signal.split(".", 1)[0]
+                        not in ("binary_sensor", "input_boolean", "switch")
+                    )
+                )
+                or set(load) - {CONF_POWER_ENTITY, CONF_SURPLUS_ENTITY}
+            ):
+                errors[CONF_EXCLUDED_LOADS] = "invalid_excluded_load"
+                continue
+            seen.add(power)
+            normalized = {CONF_POWER_ENTITY: power}
+            if signal:
+                normalized[CONF_SURPLUS_ENTITY] = signal
+            normalized_loads.append(normalized)
+        if normalized_loads:
+            data[CONF_EXCLUDED_LOADS] = sorted(
+                normalized_loads, key=lambda load: load[CONF_POWER_ENTITY]
+            )
+        else:
+            data.pop(CONF_EXCLUDED_LOADS, None)
 
     numeric_fields = (
         (CONF_CAPACITY_KWH, "invalid_capacity", lambda value: value > 0),
@@ -257,6 +323,18 @@ def _validate_source_entities(
         errors[CONF_RESERVE_SOC_ENTITY] = (
             "invalid_reserve" if error == "invalid_soc_value" else error
         )
+    for load in data.get(CONF_EXCLUDED_LOADS, []):
+        if error := _validate_entity_state(
+            hass,
+            load[CONF_POWER_ENTITY],
+            expected_units=SUPPORTED_POWER_UNITS,
+            non_negative=True,
+        ):
+            errors[CONF_EXCLUDED_LOADS] = error
+        if signal := load.get(CONF_SURPLUS_ENTITY):
+            state = hass.states.get(signal)
+            if state is None or state.state not in ("on", "off"):
+                errors[CONF_EXCLUDED_LOADS] = "invalid_surplus_state"
     return errors
 
 

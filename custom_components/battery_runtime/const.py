@@ -13,6 +13,9 @@ PLATFORMS: Final = (Platform.SENSOR,)
 
 CONF_BATTERY_SOC_ENTITY: Final = "battery_soc_entity"
 CONF_HOME_CONSUMPTION_ENTITY: Final = "home_consumption_entity"
+CONF_EXCLUDED_LOADS: Final = "excluded_loads"
+CONF_POWER_ENTITY: Final = "power_entity"
+CONF_SURPLUS_ENTITY: Final = "surplus_entity"
 CONF_BATTERY_POWER_ENTITY: Final = "battery_power_entity"
 CONF_CAPACITY_KWH: Final = "capacity_kwh"
 CONF_RESERVE_SOC: Final = "reserve_soc"

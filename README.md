@@ -47,6 +47,7 @@ entry for each independently measured battery.
 | Name | A non-empty name for this battery |
 | Battery SoC entity | Numeric percentage sensor |
 | Home consumption power entity | Non-negative whole-home demand in W or kW |
+| Excluded consumption (optional) | Multiple load power sensors, each with an optional surplus-active on/off entity |
 | Battery power entity | Numeric battery power in W or kW |
 | Battery capacity | Positive usable, deliverable capacity in kWh |
 | Reserve SoC | Percentage from 0 through 99 |
@@ -57,6 +58,32 @@ entry for each independently measured battery.
 The home consumption entity must represent whole-home demand, not grid import or
 grid export. The battery normally needs to supply that full demand while it is
 discharging for the learned relationship to be meaningful.
+
+### Excluding surplus-only consumption
+
+During setup or **Reconfigure**, add loads under **Excluded consumption**.
+For each load, select its power sensor (W or kW). Optionally select a
+`binary_sensor`, `input_boolean`, or `switch` that is on when the load is
+surplus-only. Without a signal, that load is always excluded; with a signal,
+it is excluded only while the signal is on.
+
+Selected power is summed and subtracted from household demand, with a minimum
+of zero. This adjusted demand feeds learning, battery profile forecasts, and
+both remaining-energy forecasts (until midnight and sunset). Only select loads
+already included in whole-home demand; avoid overlapping meters. Actual battery
+power is never reduced, including the measured-discharge learning fallback.
+Battery-share learning pauses when demand is removed, so exclusions are not
+mistaken for increased inverter losses.
+
+Changing exclusions resets incompatible learned history. Unconditional loads
+are also subtracted from Recorder history using matching five-minute timestamps;
+intervals with missing excluded-load statistics are skipped. With any conditional
+exclusion, learning starts live instead, because aggregate statistics cannot
+reconstruct past on/off gating.
+
+An unavailable active load sensor or unknown surplus signal prevents new demand
+observations and current-load corrections rather than assuming zero exclusion.
+Existing learned energy forecasts remain available without that correction.
 
 Capacity must represent the energy between 0% and 100% SoC at the same
 measurement boundary as the battery power sensor. The integration does not add

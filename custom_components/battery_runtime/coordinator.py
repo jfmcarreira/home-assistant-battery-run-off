@@ -39,9 +39,12 @@ from .const import (
     CONF_BATTERY_SOC_ENTITY,
     CONF_CAPACITY_KWH,
     CONF_DISCHARGE_THRESHOLD_W,
+    CONF_EXCLUDED_LOADS,
     CONF_HOME_CONSUMPTION_ENTITY,
+    CONF_POWER_ENTITY,
     CONF_RESERVE_SOC,
     CONF_RESERVE_SOC_ENTITY,
+    CONF_SURPLUS_ENTITY,
     DEFAULT_BATTERY_POWER_SIGN,
     DEFAULT_DISCHARGE_THRESHOLD_W,
     MAX_RESERVE_SOC_PERCENT,
@@ -101,6 +104,10 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
             zip(SOURCE_ENTITY_KEYS, self.source_entity_ids, strict=True)
         )
         self.reserve_soc_entity_id = entry.data.get(CONF_RESERVE_SOC_ENTITY)
+        self.excluded_loads = entry.data.get(CONF_EXCLUDED_LOADS, [])
+        self.source_entity_ids += tuple(
+            entity_id for load in self.excluded_loads for entity_id in load.values()
+        )
         if self.reserve_soc_entity_id:
             self.source_entity_ids += (self.reserve_soc_entity_id,)
         self.timezone_name = hass.config.time_zone
@@ -241,11 +248,43 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
         """Read and normalize all source entities at one point in time."""
         return (
             self._read_soc(self.hass.states.get(self.soc_entity_id)),
-            self._read_power(
-                self.hass.states.get(self.home_power_entity_id), non_negative=True
-            ),
+            self._read_adjusted_home_power(),
             self._read_power(self.hass.states.get(self.battery_power_entity_id)),
         )
+
+    def _read_adjusted_home_power(self) -> float | None:
+        """Subtract only known, active excluded loads from whole-home demand."""
+        home = self._read_power(
+            self.hass.states.get(self.home_power_entity_id), non_negative=True
+        )
+        if home is None:
+            return None
+        excluded = 0.0
+        for load in self.excluded_loads:
+            if signal := load.get(CONF_SURPLUS_ENTITY):
+                state = self.hass.states.get(signal)
+                if state is None or state.state not in ("on", "off"):
+                    return None
+                if state.state == "off":
+                    continue
+            power = self._read_power(
+                self.hass.states.get(load[CONF_POWER_ENTITY]), non_negative=True
+            )
+            if power is None:
+                return None
+            excluded += power
+        return max(0.0, home - excluded)
+
+    def _ratio_learning_power(
+        self, home_load_w: float | None, battery_power_w: float | None
+    ) -> float | None:
+        """Do not misinterpret removed demand as increased inverter losses."""
+        raw_home = self._read_power(
+            self.hass.states.get(self.home_power_entity_id), non_negative=True
+        )
+        if raw_home != home_load_w:
+            return None
+        return battery_power_w
 
     @staticmethod
     def _read_soc(state: State | None) -> float | None:
@@ -331,18 +370,25 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
         if self._stopped:
             return
         _, home_load_w, battery_power_w = self._read_sources()
-        if self.model.observe(now, home_load_w, battery_power_w):
+        if self.model.observe(
+            now, home_load_w, self._ratio_learning_power(home_load_w, battery_power_w)
+        ):
             self._schedule_save()
         await self.async_request_refresh()
 
     async def _async_bootstrap_recorder(self) -> int:
         """Bootstrap profile aggregates from supported Recorder statistics APIs."""
+        # Five-minute means cannot reconstruct on/off gating within a bucket.
+        # Never apply today's signal to historical power.
+        if any(load.get(CONF_SURPLUS_ENTITY) for load in self.excluded_loads):
+            return 0
         end_time = dt_util.utcnow()
         start_time = end_time - timedelta(days=RECORDER_HISTORY_DAYS)
         statistic_ids = {
             self.home_power_entity_id,
             self.battery_power_entity_id,
         }
+        statistic_ids.update(load[CONF_POWER_ENTITY] for load in self.excluded_loads)
         requested_units = {PowerConverter.UNIT_CLASS: UnitOfPower.WATT}
         try:
             statistics = await get_instance(self.hass).async_add_executor_job(
@@ -380,6 +426,18 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
                     timestamp, value = parsed
                     battery_by_start[timestamp.timestamp()] = value
 
+        excluded_by_start = {}
+        for load in self.excluded_loads:
+            rows = statistics.get(load[CONF_POWER_ENTITY], ())
+            if not isinstance(rows, list | tuple):
+                rows = ()
+            excluded_by_start[load[CONF_POWER_ENTITY]] = {
+                parsed[0].timestamp(): parsed[1]
+                for row in rows
+                if (parsed := self._parse_statistics_row(row, non_negative=True))
+                is not None
+            }
+
         observations = 0
         home_rows = statistics.get(self.home_power_entity_id, ())
         if not isinstance(home_rows, list | tuple):
@@ -392,6 +450,16 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
         ]
         for timestamp, home_load_w in sorted(parsed_home_rows):
             battery_power_w = battery_by_start.get(timestamp.timestamp())
+            excluded_values = [
+                values.get(timestamp.timestamp())
+                for values in excluded_by_start.values()
+            ]
+            if any(value is None for value in excluded_values):
+                continue
+            excluded = sum(excluded_values)
+            home_load_w = max(0.0, home_load_w - excluded)
+            if excluded > 0:
+                battery_power_w = None
             if self.model.observe(timestamp, home_load_w, battery_power_w):
                 observations += 1
 
@@ -479,11 +547,16 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
 
     def _storage_identity(self) -> dict[str, object]:
         """Return fields whose changes invalidate learned aggregate data."""
-        return {
+        identity = {
             "timezone": self.timezone_name,
             "source_entities": dict(self._source_identity),
             "battery_power_sign": self.configured_power_sign.value,
         }
+        if self.excluded_loads:
+            identity[CONF_EXCLUDED_LOADS] = sorted(
+                self.excluded_loads, key=lambda load: load[CONF_POWER_ENTITY]
+            )
+        return identity
 
     @staticmethod
     def _parse_stored_datetime(value: object) -> datetime | None:
