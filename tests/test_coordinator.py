@@ -532,6 +532,9 @@ async def test_household_forecasts_ignore_battery_source_validation(
     ):
         result = await coordinator._async_update_data()
     assert result.status is PredictionStatus.SOURCE_UNAVAILABLE
+    assert result.home_load_forecast is not None
+    assert result.home_load_forecast.intervals[0].power_w == pytest.approx(1000)
+    assert (result.home_load_w is None) == (invalid_source == "home")
     assert result.remaining_home_energy_today_kwh == pytest.approx(12)
     assert result.remaining_home_energy_until_sunset_kwh == pytest.approx(2.5)
     assert astral.call_args.args[2] == NOW.date()

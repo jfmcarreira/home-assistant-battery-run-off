@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -35,6 +35,10 @@ from .model import (
 
 type NativeSensorValue = str | int | float | datetime | None
 
+ATTR_FORECAST = "forecast"
+ATTR_SOC_FORECAST = "soc_forecast"
+LOAD_CHART_HORIZON = timedelta(hours=24)
+
 _FORECAST_STATUSES = frozenset(
     (
         PredictionStatus.DISCHARGING,
@@ -60,6 +64,12 @@ def _diagnostic_value(
     return value if result.status in _DIAGNOSTIC_STATUSES else None
 
 
+def _forecast_home_power(result: PredictionResult) -> float | None:
+    """Return mean forecast power in the first interval, if one is available."""
+    forecast = result.home_load_forecast
+    return forecast.intervals[0].power_w if forecast and forecast.intervals else None
+
+
 @dataclass(frozen=True, kw_only=True)
 class BatteryRuntimeSensorEntityDescription(SensorEntityDescription):
     """Describe a Home Battery Runtime sensor."""
@@ -69,6 +79,25 @@ class BatteryRuntimeSensorEntityDescription(SensorEntityDescription):
 
 
 SENSOR_DESCRIPTIONS: tuple[BatteryRuntimeSensorEntityDescription, ...] = (
+    BatteryRuntimeSensorEntityDescription(
+        key="measured_home_load",
+        translation_key="measured_home_load",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        requires_value=True,
+        value_fn=lambda result: result.home_load_w,
+    ),
+    BatteryRuntimeSensorEntityDescription(
+        key="home_load_forecast",
+        translation_key="home_load_forecast",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        requires_value=True,
+        value_fn=_forecast_home_power,
+    ),
     BatteryRuntimeSensorEntityDescription(
         key="estimated_depletion_time",
         translation_key="estimated_depletion_time",
@@ -159,6 +188,7 @@ class BatteryRuntimeSensor(CoordinatorEntity[BatteryRuntimeCoordinator], SensorE
 
     entity_description: BatteryRuntimeSensorEntityDescription
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({ATTR_FORECAST, ATTR_SOC_FORECAST})
 
     def __init__(
         self,
@@ -187,6 +217,38 @@ class BatteryRuntimeSensor(CoordinatorEntity[BatteryRuntimeCoordinator], SensorE
     def native_value(self) -> NativeSensorValue:
         """Return the latest coordinator value without performing I/O."""
         return self.entity_description.value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, list[list[float]]] | None:
+        """Publish the latest chart data without adding the series to Recorder."""
+        result = self.coordinator.data
+        if self.entity_description.key == "home_load_forecast":
+            forecast = result.home_load_forecast
+            if not forecast or not forecast.intervals:
+                return None
+            chart_end = min(
+                forecast.start + LOAD_CHART_HORIZON, forecast.intervals[-1].end
+            )
+            points = []
+            for interval in forecast.intervals:
+                points.append(
+                    [int(interval.start.timestamp() * 1000), interval.power_w]
+                )
+                if interval.end >= chart_end:
+                    points.append([int(chart_end.timestamp() * 1000), interval.power_w])
+                    break
+            return {ATTR_FORECAST: points}
+        if (
+            self.entity_description.key == "estimated_runtime"
+            and result.battery_soc_forecast
+        ):
+            return {
+                ATTR_SOC_FORECAST: [
+                    [int(timestamp.timestamp() * 1000), soc]
+                    for timestamp, soc in result.battery_soc_forecast
+                ]
+            }
+        return None
 
 
 __all__ = [

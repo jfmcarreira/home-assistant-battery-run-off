@@ -149,6 +149,8 @@ async def test_learning_forecasts_and_identity(hass, battery_entry):
         ),
     ):
         result = await runtime._async_update_data()
+    assert result.home_load_w == pytest.approx(1000)
+    assert result.home_load_forecast.intervals[0].power_w == pytest.approx(1000)
     assert result.remaining_home_energy_until_sunset_kwh == pytest.approx(6)
     assert result.remaining_home_energy_today_kwh == pytest.approx(12)
     assert result.runtime_hours == pytest.approx(5)

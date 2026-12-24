@@ -211,13 +211,15 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
                     self.model.config, reserve_soc_percent=reserve
                 )
         self.model.update_current_conditions(now, home_load_w, battery_power_w)
+        home_load_forecast = self.model.forecast_home_load(now)
         result = self.model.predict(
             PredictionInput(
                 timestamp=now,
                 soc_percent=soc_percent,
                 home_load_w=home_load_w,
                 battery_power_w=battery_power_w,
-            )
+            ),
+            home_load_forecast=home_load_forecast,
         )
         local_now = now.astimezone(self.model.profile.timezone)
         next_midnight = datetime.combine(
@@ -228,13 +230,13 @@ class BatteryRuntimeCoordinator(DataUpdateCoordinator[PredictionResult]):
         sunset = get_astral_event_date(self.hass, SUN_EVENT_SUNSET, local_now.date())
         result = replace(
             result,
-            remaining_home_energy_today_kwh=self.model.estimate_energy_kwh(
-                now, next_midnight, home_load_w=home_load_w
+            home_load_w=home_load_w,
+            home_load_forecast=home_load_forecast,
+            remaining_home_energy_today_kwh=home_load_forecast.energy_until(
+                next_midnight
             ),
             remaining_home_energy_until_sunset_kwh=(
-                self.model.estimate_energy_kwh(now, sunset, home_load_w=home_load_w)
-                if sunset is not None
-                else None
+                home_load_forecast.energy_until(sunset) if sunset is not None else None
             ),
         )
         self.update_interval = (

@@ -637,6 +637,38 @@ class PredictionInput:
 
 
 @dataclass(frozen=True, slots=True)
+class HomeLoadInterval:
+    """A constant-power forecast interval on the UTC timeline."""
+
+    start: datetime
+    end: datetime
+    power_w: float
+
+
+@dataclass(frozen=True, slots=True)
+class HomeLoadForecast:
+    """One demand snapshot shared by the dashboard and downstream estimates."""
+
+    start: datetime
+    intervals: tuple[HomeLoadInterval, ...] = ()
+
+    def energy_until(self, end: datetime) -> float | None:
+        """Integrate the forecast through the given time, including partial steps."""
+        end = _require_aware(end, "end").astimezone(UTC)
+        if end <= self.start:
+            return 0.0
+        if not self.intervals or end > self.intervals[-1].end:
+            return None
+        return math.fsum(
+            interval.power_w
+            * (min(end, interval.end) - interval.start).total_seconds()
+            / 3_600_000
+            for interval in self.intervals
+            if interval.start < end
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PredictionResult:
     """Complete prediction and diagnostic output for coordinator consumers."""
 
@@ -649,6 +681,9 @@ class PredictionResult:
     used_fallback: bool
     remaining_home_energy_today_kwh: float | None = None
     remaining_home_energy_until_sunset_kwh: float | None = None
+    home_load_w: float | None = None
+    home_load_forecast: HomeLoadForecast | None = None
+    battery_soc_forecast: tuple[tuple[datetime, float], ...] = ()
 
 
 class BatteryRuntimeModel:
@@ -684,34 +719,39 @@ class BatteryRuntimeModel:
         Discharge smoothing is scoped to one active discharge session. A valid
         idle or charging reading ends that session so its zero-normalized power
         cannot dilute the first reading when discharge starts again.
+        Household smoothing continues without battery power. Return whether
+        both inputs were valid.
         """
 
         timestamp = _require_aware(timestamp)
         home_load = _source_number(home_load_w, minimum=0.0)
         battery_power = _source_number(battery_power_w)
-        if home_load is None or battery_power is None:
+        if home_load is None:
             self._recent_home_load.reset()
             self._recent_discharge.reset()
             self._load_adjustment.reset()
             return False
+
+        if battery_power is None:
+            self._recent_discharge.reset()
+        else:
+            discharge = normalize_discharge_power(
+                battery_power, self.config.battery_power_sign
+            )
+            if discharge > self.config.discharge_threshold_w:
+                self._recent_discharge.update(
+                    discharge,
+                    timestamp,
+                    time_constant=CURRENT_DISCHARGE_TIME_CONSTANT,
+                )
+            else:
+                self._recent_discharge.reset()
 
         recent_home = self._recent_home_load.update(
             home_load,
             timestamp,
             time_constant=CURRENT_LOAD_TIME_CONSTANT,
         )
-        discharge = normalize_discharge_power(
-            battery_power, self.config.battery_power_sign
-        )
-        if discharge > self.config.discharge_threshold_w:
-            self._recent_discharge.update(
-                discharge,
-                timestamp,
-                time_constant=CURRENT_DISCHARGE_TIME_CONSTANT,
-            )
-        else:
-            self._recent_discharge.reset()
-
         expected = self.profile.estimate_home_load(timestamp)
         if expected.home_load_w is not None and expected.home_load_w > 0:
             raw_adjustment = min(
@@ -732,7 +772,7 @@ class BatteryRuntimeModel:
                 )
         else:
             self._load_adjustment.reset()
-        return True
+        return battery_power is not None
 
     def observe(
         self,
@@ -765,63 +805,63 @@ class BatteryRuntimeModel:
             self.last_sample = timestamp
         return True
 
-    def estimate_energy_kwh(
-        self,
-        start: datetime,
-        end: datetime,
-        *,
-        home_load_w: float | None = None,
-    ) -> float | None:
-        """Integrate household profile power over real elapsed quarter hours.
-
-        Current household power only adjusts a learned profile, never replaces
-        it. Its bounded ratio decays linearly to one over the first 30 minutes.
-        Integrating that linear correction analytically avoids step-size error.
-        No battery inputs or runtime smoothing state are used or modified.
-        """
-        cursor = start_utc = _require_aware(start, "start").astimezone(UTC)
-        end_utc = _require_aware(end, "end").astimezone(UTC)
-        if end_utc <= start_utc:
+    def estimate_energy_kwh(self, start: datetime, end: datetime) -> float | None:
+        """Estimate household energy from the same demand forecast as runtime."""
+        start = _require_aware(start, "start").astimezone(UTC)
+        end = _require_aware(end, "end").astimezone(UTC)
+        if end <= start:
             return 0.0
+        horizon = max(end, start + timedelta(hours=MAX_FORECAST_HOURS))
+        return self.forecast_home_load(start, horizon).energy_until(end)
 
-        expected = self.profile.estimate_home_load(start_utc).home_load_w
-        if expected is None:
-            return None
-        current = _source_number(home_load_w, minimum=0.0)
-        adjustment = (
-            min(max(current / expected, CURRENT_ADJUSTMENT_MIN), CURRENT_ADJUSTMENT_MAX)
-            if current is not None and expected > 0
-            else 1.0
+    def forecast_home_load(
+        self, start: datetime, end: datetime | None = None
+    ) -> HomeLoadForecast:
+        """Forecast adjusted household demand without requiring battery readings."""
+        start = _require_aware(start, "start").astimezone(UTC)
+        end = (
+            _require_aware(end, "end").astimezone(UTC)
+            if end is not None
+            else start + timedelta(hours=MAX_FORECAST_HOURS)
         )
-        horizon_seconds = CURRENT_ADJUSTMENT_HORIZON_HOURS * 3600
-
-        def correction_area(elapsed_seconds: float) -> float:
-            """Integral of the decaying correction, expressed in seconds."""
-            t = min(elapsed_seconds, horizon_seconds)
-            return t - t * t / (2 * horizon_seconds)
-
-        energy_kwh = 0.0
-        while cursor < end_utc:
+        intervals: list[HomeLoadInterval] = []
+        cursor = start
+        adjustment = self._load_adjustment.value or 1.0
+        taper_duration = timedelta(hours=CURRENT_ADJUSTMENT_HORIZON_HOURS)
+        taper_end = start + taper_duration
+        estimates: dict[int, float] = {}
+        while cursor < end:
             local = cursor.astimezone(self.profile.timezone)
-            slot_remaining = timedelta(
+            slot_end = cursor + timedelta(
                 minutes=SLOT_MINUTES - local.minute % SLOT_MINUTES,
                 seconds=-local.second,
                 microseconds=-local.microsecond,
             )
-            interval_end = min(cursor + slot_remaining, end_utc)
-            power = self.profile.estimate_home_load(cursor).home_load_w
-            if power is None:
-                return None
-            a = (cursor - start_utc).total_seconds()
-            b = (interval_end - start_utc).total_seconds()
-            weighted_seconds = (
-                b - a + (adjustment - 1.0) * (correction_area(b) - correction_area(a))
-            )
-            energy_kwh += power * weighted_seconds / 3_600_000
+            slot = self.profile.slot_for(cursor)
+            if slot not in estimates:
+                power = self.profile.estimate_home_load(cursor).home_load_w
+                if power is None:
+                    return HomeLoadForecast(start)
+                estimates[slot] = power
+            interval_end = min(slot_end, end)
+            power = estimates[slot]
+            if cursor < taper_end and adjustment != 1.0:
+                interval_end = min(interval_end, cursor + FORECAST_STEP, taper_end)
+                # The midpoint gives the interval's mean for a linear taper.
+                midpoint = cursor + (interval_end - cursor) / 2
+                power *= 1.0 + (adjustment - 1.0) * (
+                    (taper_end - midpoint) / taper_duration
+                )
+            intervals.append(HomeLoadInterval(cursor, interval_end, power))
             cursor = interval_end
-        return energy_kwh
+        return HomeLoadForecast(start, tuple(intervals))
 
-    def predict(self, inputs: PredictionInput) -> PredictionResult:
+    def predict(
+        self,
+        inputs: PredictionInput,
+        *,
+        home_load_forecast: HomeLoadForecast | None = None,
+    ) -> PredictionResult:
         """Predict reserve depletion from validated current source readings."""
 
         if not isinstance(inputs, PredictionInput):
@@ -871,14 +911,22 @@ class BatteryRuntimeModel:
                 coverage_percent=0.0,
                 average_discharge_w=None,
                 used_fallback=False,
+                battery_soc_forecast=((now, soc),),
             )
 
-        result = self._profile_forecast(
-            now,
-            remaining_energy,
-            starting_discharge,
-            discharge if operating_status is None else starting_discharge,
-        )
+        if self.profile.observed_cell_count() < MIN_PROFILE_CELLS:
+            result = self._constant_power_forecast(
+                now, soc, remaining_energy, starting_discharge
+            )
+        else:
+            result = self._profile_forecast(
+                now,
+                soc,
+                remaining_energy,
+                starting_discharge,
+                discharge if operating_status is None else starting_discharge,
+                home_load_forecast or self.forecast_home_load(now),
+            )
         if (
             operating_status is not None
             and result.status is not PredictionStatus.BEYOND_HORIZON
@@ -901,12 +949,17 @@ class BatteryRuntimeModel:
     def _constant_power_forecast(
         self,
         now: datetime,
+        soc: float,
         remaining_energy_kwh: float,
         discharge_w: float,
     ) -> PredictionResult:
         runtime = constant_power_runtime_hours(remaining_energy_kwh, discharge_w)
         if runtime is None or runtime > MAX_FORECAST_HOURS:
             average = discharge_w if discharge_w > 0 else None
+            horizon = _timeline_add(now, timedelta(hours=MAX_FORECAST_HOURS))
+            remaining = (
+                remaining_energy_kwh - (average or 0) * MAX_FORECAST_HOURS / 1000
+            )
             return PredictionResult(
                 status=PredictionStatus.BEYOND_HORIZON,
                 confidence=PredictionConfidence.LOW,
@@ -915,30 +968,41 @@ class BatteryRuntimeModel:
                 coverage_percent=self._coverage_for(now, MAX_FORECAST_HOURS),
                 average_discharge_w=average,
                 used_fallback=True,
+                battery_soc_forecast=(
+                    (now, soc),
+                    (horizon, self._soc_at_energy(remaining)),
+                ),
             )
+        depletion_time = _timeline_add(now, timedelta(hours=runtime))
         return PredictionResult(
             status=PredictionStatus.LEARNING,
             confidence=PredictionConfidence.LOW,
-            depletion_time=_timeline_add(now, timedelta(hours=runtime)),
+            depletion_time=depletion_time,
             runtime_hours=runtime,
             coverage_percent=self._coverage_for(now, runtime),
             average_discharge_w=discharge_w,
             used_fallback=True,
+            battery_soc_forecast=(
+                (now, soc),
+                (depletion_time, self.config.reserve_soc_percent),
+            ),
+        )
+
+    def _soc_at_energy(self, energy_above_reserve_kwh: float) -> float:
+        return self.config.reserve_soc_percent + (
+            max(energy_above_reserve_kwh, 0.0) / self.config.capacity_kwh * 100.0
         )
 
     def _profile_forecast(
         self,
         now: datetime,
+        soc: float,
         remaining_energy_kwh: float,
         recent_discharge_w: float,
         current_discharge_w: float,
+        home_load_forecast: HomeLoadForecast,
     ) -> PredictionResult:
         share = self.battery_share.forecast_multiplier
-        current_adjustment = (
-            self._load_adjustment.value
-            if self._load_adjustment.value is not None
-            else 1.0
-        )
         expected_now = self.profile.estimate_home_load(now)
         if expected_now.home_load_w is not None and expected_now.home_load_w > 0:
             expected_current_discharge = expected_now.home_load_w * share
@@ -947,93 +1011,75 @@ class BatteryRuntimeModel:
 
         cumulative_energy = 0.0
         elapsed_hours = 0.0
-        exact_steps = 0
-        total_steps = 0
+        exact_hours = 0.0
         effective_weight_sum = 0.0
         variation_sum = 0.0
-
-        while elapsed_hours < MAX_FORECAST_HOURS:
-            midpoint_hours = elapsed_hours + FORECAST_STEP_HOURS / 2.0
-            midpoint = _timeline_add(now, timedelta(hours=midpoint_hours))
-            if self.profile.observed_cell_count() < MIN_PROFILE_CELLS:
-                return self._constant_power_forecast(
-                    now, remaining_energy_kwh, recent_discharge_w
+        depletion_time = None
+        soc_forecast = [(now, soc)]
+        for interval in home_load_forecast.intervals:
+            hours = (interval.end - interval.start).total_seconds() / 3600
+            discharge_kw = interval.power_w * share / 1000.0
+            remaining = remaining_energy_kwh - cumulative_energy
+            energy_at_end = cumulative_energy + discharge_kw * hours
+            # Summing interval energy can leave an exact horizon hit a few
+            # floating-point rounding increments short of reserve.
+            reaches_reserve = discharge_kw > 0 and (
+                energy_at_end >= remaining_energy_kwh
+                or math.isclose(energy_at_end, remaining_energy_kwh, rel_tol=1e-12)
+            )
+            if reaches_reserve:
+                hours = min(hours, remaining / discharge_kw)
+                depletion_time = _timeline_add(
+                    now, timedelta(hours=elapsed_hours + hours)
                 )
-            estimate = self.profile.estimate_home_load(midpoint)
-            if estimate.home_load_w is None:
-                baseline_discharge = recent_discharge_w
-            else:
-                # A temporary load should affect only the near term, not scale
-                # unrelated household activity several hours into the future.
-                adjustment = 1.0 + (current_adjustment - 1.0) * max(
-                    1.0 - midpoint_hours / CURRENT_ADJUSTMENT_HORIZON_HOURS,
-                    0.0,
-                )
-                baseline_discharge = estimate.home_load_w * share * adjustment
 
-            predicted_discharge = max(baseline_discharge, 0.0)
-            step_energy = predicted_discharge * FORECAST_STEP_HOURS / 1000.0
-
-            total_steps += 1
-            if estimate.exact and estimate.cell is not None:
-                exact_steps += 1
-                effective_weight_sum += estimate.cell.effective_weight
-                if estimate.cell.mean > 0:
-                    variation_sum += min(
-                        math.sqrt(estimate.cell.variance) / estimate.cell.mean,
+            cell = self.profile.cell_at(interval.start)
+            if cell.sample_count > 0:
+                exact_hours += hours
+                effective_weight_sum += cell.effective_weight * hours
+                if cell.mean > 0:
+                    variation_sum += hours * min(
+                        math.sqrt(cell.variance) / cell.mean,
                         CONFIDENCE_MAX_COEFFICIENT_OF_VARIATION,
                     )
-                elif estimate.cell.variance > 0:
-                    variation_sum += CONFIDENCE_MAX_COEFFICIENT_OF_VARIATION
+                elif cell.variance > 0:
+                    variation_sum += hours * CONFIDENCE_MAX_COEFFICIENT_OF_VARIATION
 
-            if (
-                step_energy > 0
-                and cumulative_energy + step_energy >= remaining_energy_kwh
-            ):
-                fraction = (remaining_energy_kwh - cumulative_energy) / step_energy
-                runtime = elapsed_hours + FORECAST_STEP_HOURS * fraction
-                coverage = exact_steps / total_steps
-                confidence = self._classify_confidence(
-                    coverage,
-                    effective_weight_sum / exact_steps if exact_steps else 0.0,
-                    variation_sum / exact_steps if exact_steps else 1.0,
-                    current_discharge_w,
-                    expected_current_discharge,
+            cumulative_energy += discharge_kw * hours
+            elapsed_hours += hours
+            if reaches_reserve:
+                soc_forecast.append((depletion_time, self.config.reserve_soc_percent))
+                break
+            soc_forecast.append(
+                (
+                    interval.end,
+                    self._soc_at_energy(remaining_energy_kwh - cumulative_energy),
                 )
-                return PredictionResult(
-                    status=PredictionStatus.DISCHARGING,
-                    confidence=confidence,
-                    depletion_time=_timeline_add(now, timedelta(hours=runtime)),
-                    runtime_hours=runtime,
-                    coverage_percent=coverage * 100.0,
-                    average_discharge_w=remaining_energy_kwh * 1000.0 / runtime,
-                    used_fallback=False,
-                )
+            )
 
-            cumulative_energy += step_energy
-            elapsed_hours += FORECAST_STEP_HOURS
-
-        coverage = exact_steps / total_steps if total_steps else 0.0
-        average_discharge = (
-            cumulative_energy * 1000.0 / MAX_FORECAST_HOURS
-            if cumulative_energy > 0
-            else 0.0
-        )
+        coverage = exact_hours / elapsed_hours if elapsed_hours else 0.0
         confidence = self._classify_confidence(
             coverage,
-            effective_weight_sum / exact_steps if exact_steps else 0.0,
-            variation_sum / exact_steps if exact_steps else 1.0,
+            effective_weight_sum / exact_hours if exact_hours else 0.0,
+            variation_sum / exact_hours if exact_hours else 1.0,
             current_discharge_w,
             expected_current_discharge,
         )
         return PredictionResult(
-            status=PredictionStatus.BEYOND_HORIZON,
+            status=(
+                PredictionStatus.DISCHARGING
+                if depletion_time is not None
+                else PredictionStatus.BEYOND_HORIZON
+            ),
             confidence=confidence,
-            depletion_time=None,
-            runtime_hours=None,
+            depletion_time=depletion_time,
+            runtime_hours=elapsed_hours if depletion_time is not None else None,
             coverage_percent=coverage * 100.0,
-            average_discharge_w=average_discharge,
+            average_discharge_w=(
+                cumulative_energy * 1000.0 / elapsed_hours if elapsed_hours else 0.0
+            ),
             used_fallback=False,
+            battery_soc_forecast=tuple(soc_forecast),
         )
 
     def _coverage_for(self, now: datetime, runtime_hours: float) -> float:

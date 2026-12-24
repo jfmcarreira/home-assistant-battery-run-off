@@ -86,6 +86,12 @@
   },
   "entity": {
     "sensor": {
+      "measured_home_load": {
+        "name": "Measured home load"
+      },
+      "home_load_forecast": {
+        "name": "Home load forecast"
+      },
       "remaining_home_energy_today": {
         "name": "Remaining home energy today"
       },

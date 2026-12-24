@@ -3,13 +3,13 @@
 > [!IMPORTANT]
 > This integration is mainly a result of Vibe Coding.
 
-Home Battery Runtime is a local Home Assistant custom integration that estimates
-when a home battery will reach its configured reserve state of charge (SoC). It
-combines current battery conditions with a learned time-of-day household load
-profile. No cloud service, external API, telemetry, or machine-learning library
-is required.
+Home Battery Runtime is a local Home Assistant custom integration that forecasts
+household power demand from a learned time-of-day profile. It uses that forecast
+to estimate energy use until sunset or midnight and when a home battery would
+reach its configured reserve state of charge (SoC). No cloud service, external
+API, telemetry, or machine-learning library is required.
 
-The forecast is conditional: it answers **when the battery would reach reserve
+The battery forecast answers **when the battery would reach reserve
 if it started or continued discharging now**. It does not predict future solar
 production, charging, or a scheduled change in battery operating mode.
 
@@ -108,6 +108,8 @@ entity IDs.
 
 | Sensor | Semantics |
 | --- | --- |
+| Measured home load | Current measured household power in W, after configured exclusions |
+| Home load forecast | Average power in the first forecast interval in W, with the next 24 hours as timestamped points |
 | Estimated battery depletion time | Timezone-aware timestamp at which SoC would reach reserve if discharge started or continued now |
 | Estimated battery runtime | Decimal hours until reserve if discharge started or continued now, exposed as a duration sensor |
 
@@ -120,27 +122,23 @@ does not reach reserve within 48 hours is also unknown; the status sensor
 explains that result. At or below reserve, runtime is zero and depletion time is
 the current time.
 
-Two additional sensors are enabled by default:
+The measured and forecast load sensors do not require valid battery readings.
+With a missing household reading, the measured sensor is unavailable and the
+forecast uses the learned baseline without a live correction. An empty profile
+makes the load forecast unavailable.
+
+Two energy forecast sensors are also enabled by default:
 
 | Sensor | Semantics |
 | --- | --- |
 | Remaining home energy today | Estimated whole-home consumption from now until the next local midnight, in kWh |
 | Remaining home energy until sunset | Estimated whole-home consumption from now until today's local sunset, in kWh |
 
-These are **consumption forecasts**, not remaining battery energy or battery
-discharge estimates. They use the same learned quarter-hour profile, without
-battery-share scaling, and remain usable with missing battery SoC, power, or
-reserve readings. Any learned slot is sufficient: missing slots use the
-effective-weighted profile average. An empty profile makes these sensors
-unavailable; current power alone is not a fallback.
-
-Valid current household power supplies a bounded correction (0.6–1.6 times the
-profile's current estimate), decaying linearly to the baseline over 30 minutes.
-Missing household power uses the unadjusted profile. This correction is computed
-directly from the household reading, independently of battery runtime smoothing;
-it never substitutes for missing history. A zero profile remains zero.
-Partial quarter-hours and the linear correction are integrated by actual elapsed
-time, including 23/25-hour daylight-saving days.
+These sensors integrate the same **household demand forecast** shown on the
+chart, without battery-share scaling. They remain usable with missing battery
+SoC, power, or reserve readings. Any learned slot is sufficient: missing slots
+use the effective-weighted profile average. Current power alone does not
+produce a household forecast.
 
 The sunset forecast is zero from sunset through the rest of that local day,
 even without learned history. It never switches to tomorrow's sunset before
@@ -163,7 +161,7 @@ integration device's entity list when needed.
 | --- | --- |
 | Prediction status | `discharging`, `idle`, `charging`, `learning`, `source_unavailable`, or `beyond_horizon` |
 | Prediction confidence | `low`, `medium`, or `high`; model-quality classification, not a probability |
-| History coverage | Percentage of forecast-relevant time slots backed by learned observations |
+| History coverage | Percentage of the forecast backed by observations for the matching time slots |
 | Forecast average discharge | Average power demand in watts used by the actual or hypothetical forecast; unknown at or below reserve |
 
 Status values have these exact meanings:
@@ -178,6 +176,14 @@ Status values have these exact meanings:
 | `beyond_horizon` | Predicted energy use does not reach reserve within 48 hours |
 
 ## Calculation
+
+The household forecast starts with the learned quarter-hour profile. The model
+smooths the current adjusted household demand and its ratio to the learned
+baseline. The ratio is bounded to 0.6–1.6 and tapers back to 1.0 over the next
+30 minutes. During the taper, each forecast interval is at most five minutes
+long; after it, the forecast follows the quarter-hour profile. The chart and
+the energy estimates use those same interval averages. Energy is integrated by
+elapsed time, including through daylight-saving changes.
 
 Available energy above reserve is:
 
@@ -195,23 +201,17 @@ configured_sign = +1 for positive-discharge, -1 for negative-discharge
 
 After sign normalization, power less than the negative threshold is charging,
 power from the negative threshold through the positive threshold is idle, and
-power greater than the positive threshold is active discharge. During a
-profile-based forecast, each future baseline is:
+power greater than the positive threshold is active discharge. When enough
+history is available, the battery forecast uses the same demand curve:
 
 ```text
-baseline_discharge_w = historical_home_load_w * max(1.0, learned_battery_share)
+forecast_discharge_w = forecast_home_load_w * max(1.0, learned_battery_share)
 ```
 
-The model uses one shared local-time history for every future date.
-Current home load and active battery discharge use time-based smoothing so the
-result is independent of how frequently source entities update. The current-load
-adjustment is itself smoothed before being applied to the profile, then tapers
-linearly to the learned baseline within the first 30 forecast minutes. Later
-steps use the unadjusted learned baseline. Short battery-power spikes
-are not injected directly into the profile forecast. Predicted watts are
-integrated in five-minute steps and converted to kWh. The final step is
-interpolated to produce a more precise depletion timestamp, and forecasting
-stops after 48 hours.
+The model converts predicted battery discharge to energy consumed and projects
+the resulting SoC. It interpolates within the final interval to estimate when
+the battery reaches reserve, up to 48 hours ahead. Current battery power is used
+for the operating status and the constant-power fallback while learning.
 
 ## Learning And Fallback
 
@@ -316,8 +316,67 @@ integration's aggregate data in Home Assistant's `.storage` directory.
 
 ## Dashboard Example
 
-Replace these illustrative entity IDs with the IDs created for the configured
-battery:
+Install [ApexCharts Card](https://github.com/RomRider/apexcharts-card) from HACS
+to plot recent measured demand alongside the 24-hour forecast. Add a manual
+dashboard card with the YAML below and replace the example entity IDs with yours.
+The measured line shows history collected since the sensor was added, provided
+Recorder includes that entity.
+
+```yaml
+type: custom:apexcharts-card
+header:
+  show: true
+  title: Household load
+graph_span: 30h
+span:
+  start: minute
+  offset: -6h
+now:
+  show: true
+  label: Now
+series:
+  - entity: sensor.home_battery_measured_home_load
+    name: Measured
+    curve: straight
+    extend_to: false
+  - entity: sensor.home_battery_home_load_forecast
+    name: Forecast
+    curve: stepline
+    stroke_dash: 5
+    extend_to: false
+    data_generator: |
+      return entity.attributes.forecast ?? [];
+```
+
+An optional second card shows estimated SoC if the battery discharges from now.
+The line stops at the reserve or after 48 hours. While the model is learning,
+it shows the constant-power fallback. The `forecast` and `soc_forecast` series
+are live attributes and are excluded from Recorder history.
+
+```yaml
+type: custom:apexcharts-card
+header:
+  show: true
+  title: Battery SoC if discharging now
+graph_span: 48h
+span:
+  start: minute
+yaxis:
+  - min: 0
+    max: 100
+series:
+  - entity: sensor.home_battery_estimated_battery_runtime
+    name: Projected SoC
+    unit: "%"
+    curve: straight
+    stroke_dash: 5
+    extend_to: false
+    data_generator: |
+      return entity.attributes.soc_forecast ?? [];
+```
+
+For a summary card using only built-in cards, replace the example entity IDs
+below. Enable the diagnostic sensors if you want to display their values.
 
 ```yaml
 type: vertical-stack

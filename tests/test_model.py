@@ -100,13 +100,9 @@ def test_household_energy_partial_slots_and_weighted_fallback() -> None:
 @pytest.mark.parametrize("current", [None, 0, 1000, float("nan"), -1])
 def test_household_energy_empty_profile_has_no_current_power_fallback(current) -> None:
     model = BatteryRuntimeModel(_config())
-    assert (
-        model.estimate_energy_kwh(
-            UTC_NOW, UTC_NOW + timedelta(hours=1), home_load_w=current
-        )
-        is None
-    )
-    assert model.estimate_energy_kwh(UTC_NOW, UTC_NOW, home_load_w=current) == 0
+    model.update_current_conditions(UTC_NOW, current, None)
+    assert model.estimate_energy_kwh(UTC_NOW, UTC_NOW + timedelta(hours=1)) is None
+    assert model.estimate_energy_kwh(UTC_NOW, UTC_NOW) == 0
 
 
 @pytest.mark.parametrize("naive_start", [True, False])
@@ -154,41 +150,66 @@ def test_household_energy_dst_fold_ordering_and_fractional_seconds() -> None:
 
 
 @pytest.mark.parametrize(
-    ("current", "extra"),
-    [(2000, 0.15), (0, -0.1), (None, 0), (-1, 0), (float("inf"), 0)],
+    ("current", "target"),
+    [(2000, 1.6), (0, 0.6), (None, 1), (-1, 1), (float("inf"), 1)],
 )
 def test_household_adjustment_is_bounded_decaying_and_battery_independent(
-    current, extra: float
+    current, target: float
 ) -> None:
-    model = BatteryRuntimeModel(_config(), profile=_profile())
-    # Exercise runtime state first; household integration must not mutate it.
-    model.update_current_conditions(UTC_NOW, 1000, 1200)
-    before = _predict(model)
+    model = BatteryRuntimeModel(_config(capacity_kwh=2), profile=_profile())
+    with_battery = BatteryRuntimeModel(_config(capacity_kwh=2), profile=_profile())
+    for minute in range(121):
+        now = UTC_NOW + timedelta(minutes=minute)
+        model.update_current_conditions(now, current, None)
+        with_battery.update_current_conditions(now, current, 1200)
+    forecast = model.forecast_home_load(now)
+    assert forecast == with_battery.forecast_home_load(now)
+    end = now + timedelta(hours=2)
     stored = model.to_dict()
-    assert model.estimate_energy_kwh(
-        UTC_NOW, UTC_NOW + timedelta(hours=2), home_load_w=current
-    ) == pytest.approx(2 + extra)
+    assert forecast.energy_until(end) == pytest.approx(
+        2 + (target - 1) * 0.25, abs=0.001
+    )
+    assert model.estimate_energy_kwh(now, end) == forecast.energy_until(end)
     assert model.to_dict() == stored
-    assert _predict(model) == before
-    model.update_current_conditions(UTC_NOW, 1000, None)
-    assert model.estimate_energy_kwh(
-        UTC_NOW, UTC_NOW + timedelta(hours=2), home_load_w=current
-    ) == pytest.approx(2 + extra)
+
+    model.update_current_conditions(now + timedelta(minutes=1), None, None)
+    assert model.estimate_energy_kwh(now + timedelta(minutes=1), end) == pytest.approx(
+        2 - 1 / 60
+    )
 
 
 def test_household_adjustment_partial_horizon_and_zero_profile() -> None:
     model = BatteryRuntimeModel(_config(), profile=_profile())
-    # First quarter-hour: mean multiplier 1 + 0.6 * 0.75 = 1.45.
+    model._load_adjustment.value = 1.6
+    # First quarter-hour plus half of the 15:00-20:00 forecast interval.
     assert model.estimate_energy_kwh(
-        UTC_NOW, UTC_NOW + timedelta(minutes=15), home_load_w=2000
-    ) == pytest.approx(0.25 * 1.45)
+        UTC_NOW, UTC_NOW + timedelta(minutes=17, seconds=30)
+    ) == pytest.approx(0.25 * 1.45 + 2.5 / 60 * 1.25)
     zero = BatteryRuntimeModel(_config(), profile=_profile(home_load_w=0))
-    assert (
-        zero.estimate_energy_kwh(
-            UTC_NOW, UTC_NOW + timedelta(hours=2), home_load_w=2000
-        )
-        == 0
+    zero.update_current_conditions(UTC_NOW, 2000, None)
+    assert zero.estimate_energy_kwh(UTC_NOW, UTC_NOW + timedelta(hours=2)) == 0
+
+
+def test_battery_depletion_and_soc_use_the_shared_household_curve() -> None:
+    model = BatteryRuntimeModel(
+        _config(capacity_kwh=2, reserve_soc_percent=20), profile=_profile()
     )
+    for _ in range(3):
+        model.battery_share.update(1250, 1000, UTC_NOW)
+    model._load_adjustment.value = 1.6
+    now = UTC_NOW + timedelta(minutes=13)
+    demand = model.forecast_home_load(now)
+    result = model.predict(
+        PredictionInput(now, 30, 2000, 2000), home_load_forecast=demand
+    )
+    assert result.depletion_time is not None
+    assert demand.energy_until(result.depletion_time) == pytest.approx(0.2 / 1.25)
+    assert result.battery_soc_forecast[0] == (now, 30)
+    assert result.battery_soc_forecast[-1] == (result.depletion_time, 20)
+    for timestamp, soc in result.battery_soc_forecast:
+        assert soc == pytest.approx(
+            30 - demand.energy_until(timestamp) * 1.25 / 2 * 100
+        )
 
 
 def test_energy_power_and_sign_formulas() -> None:
@@ -486,7 +507,7 @@ def test_outage_resets_stale_current_smoothing_for_one_call_recovery(
     outage_home_w: float | None,
     outage_battery_w: float | None,
 ) -> None:
-    """One current update after any source outage starts from recovered values."""
+    """A missing source resets discharge smoothing before battery recovery."""
 
     model = BatteryRuntimeModel(_config(capacity_kwh=1))
     model.update_current_conditions(UTC_NOW, 5000, 5000)
@@ -874,6 +895,18 @@ def test_profile_forecast_enforces_48_hour_horizon() -> None:
     assert result.runtime_hours is None
     assert result.depletion_time is None
     assert result.average_discharge_w == pytest.approx(100)
+
+
+def test_profile_forecast_can_reach_reserve_at_exactly_48_hours() -> None:
+    now = UTC_NOW + timedelta(minutes=13, seconds=45, microseconds=125000)
+    model = BatteryRuntimeModel(
+        _config(capacity_kwh=48 * 0.333), profile=_profile(home_load_w=333)
+    )
+    result = _predict(model, timestamp=now, home_load_w=333, battery_power_w=333)
+
+    assert result.depletion_time == now + timedelta(hours=48)
+    assert result.runtime_hours == pytest.approx(48)
+    assert result.battery_soc_forecast[-1] == (result.depletion_time, 0)
 
 
 def test_fallback_forecast_enforces_48_hour_horizon() -> None:

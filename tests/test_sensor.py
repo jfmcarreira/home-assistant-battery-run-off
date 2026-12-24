@@ -1,7 +1,7 @@
 """Tests for Home Battery Runtime sensor entities."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -90,7 +90,7 @@ async def test_platform_adds_all_entities_with_virtual_device(
     await async_setup_entry(hass, battery_entry, add_entities)
     entities = list(add_entities.call_args.args[0])
 
-    assert len(entities) == 8
+    assert len(entities) == 10
     assert {entity.unique_id for entity in entities} == {
         f"{battery_entry.entry_id}_{description.key}"
         for description in SENSOR_DESCRIPTIONS
@@ -264,7 +264,7 @@ async def test_household_entities_publish_real_ha_states(
 
     registry = er.async_get(hass)
     entities = er.async_entries_for_config_entry(registry, battery_entry.entry_id)
-    assert len(entities) == 8
+    assert len(entities) == 10
     for key, expected in [
         ("remaining_home_energy_today", "6"),
         ("remaining_home_energy_until_sunset", "0"),
@@ -293,3 +293,38 @@ async def test_household_entities_publish_real_ha_states(
     await hass.async_block_till_done()
     assert hass.states.get(sunset_id).state == "0"
     assert await hass.config_entries.async_unload(battery_entry.entry_id)
+
+
+def test_chart_sensors_publish_only_the_latest_series(battery_entry: MockConfigEntry):
+    """Keep live demand, future demand and projected SoC independently available."""
+    model = BatteryRuntimeModel(ModelConfig(10, 20, "UTC"))
+    for slot in range(4):
+        model.observe(NOW + timedelta(minutes=15 * slot), 1000, None)
+    result = model.predict(PredictionInput(NOW, 40, 1000, 1000))
+    coordinator, entities = _entities(
+        battery_entry, replace(result, home_load_forecast=model.forecast_home_load(NOW))
+    )
+    measured = entities["measured_home_load"]
+    forecast = entities["home_load_forecast"]
+    runtime = entities["estimated_runtime"]
+    assert not measured.available
+    assert forecast.available
+    assert forecast.native_value == 1000
+    points = forecast.extra_state_attributes["forecast"]
+    assert points[0] == [int(NOW.timestamp() * 1000), 1000]
+    assert points[-1] == [int((NOW + timedelta(hours=24)).timestamp() * 1000), 1000]
+    assert runtime.extra_state_attributes["soc_forecast"][-1] == [
+        int(result.depletion_time.timestamp() * 1000),
+        20,
+    ]
+    assert "forecast" in forecast._unrecorded_attributes
+    assert "soc_forecast" in runtime._unrecorded_attributes
+
+    coordinator.data = replace(
+        _result(PredictionStatus.SOURCE_UNAVAILABLE), home_load_w=0
+    )
+    assert measured.available
+    assert measured.native_value == 0
+    assert not forecast.available
+    assert forecast.extra_state_attributes is None
+    assert runtime.extra_state_attributes is None
